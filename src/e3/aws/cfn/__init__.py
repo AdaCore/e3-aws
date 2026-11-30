@@ -678,6 +678,8 @@ class Stack:
 
         parameters["ClientRequestToken"] = self.uuid
         client.create_stack(**parameters)
+        # A newly created stack has no event history to skip.
+        self.latest_read_event = None
 
         if wait:
             logger.info("Waiting for stack creation...")
@@ -817,10 +819,27 @@ class Stack:
             logger.exception(f"Stack {self.name} does not exist")
             return
 
+        if wait:
+            self._reset_event_cursor(client)
         client.delete_stack(StackName=self.name, ClientRequestToken=self.uuid)
         if wait:
             logger.info("Wait for stack deletion")
             logger.info(f"Done (status: {self.wait()})")
+
+    def _reset_event_cursor(self, client: CloudFormationClient) -> None:
+        """Save the first event older than the newest timestamp group."""
+        latest_timestamp: datetime | None = None
+        for element in Iterate["StackEventTypeDef"](
+            client.describe_stack_events, key="StackEvents", StackName=self.stack_id
+        ):
+            if latest_timestamp is None:
+                latest_timestamp = element["Timestamp"]
+            elif element["Timestamp"] != latest_timestamp:
+                self.latest_read_event = StackEvent.from_dict(element)
+                return
+
+        # Without an older event, keep the whole newest group eligible for polling.
+        self.latest_read_event = None
 
     @client("cloudformation")
     def events(
@@ -830,34 +849,42 @@ class Stack:
         failed_only: bool = False,
         mark_as_read: bool = True,
     ) -> Iterator[StackEvent]:
-        """Return non read events.
+        """Yield unread events for this operation, newest first.
+
+        Before deletion or change-set execution, the cursor is set to the first
+        event older than the newest timestamp group. Polling stops at or before
+        the cursor's timestamp, regardless of the event's operation token, so
+        older history is not fetched. Only events matching this stack's UUID
+        are yielded. Without a cursor, all history is scanned.
 
         :param failed_only: return only failed events
-        :param mark_as_read: if True, all events read won't be returned on next
-            calls to events method.
+        :param mark_as_read: advance the cursor to the newest fetched event,
+            even if filtered out; subsequent calls skip its timestamp and older
+            events. Empty polls leave the cursor unchanged.
         """
         latest_read_event = self.latest_read_event
-        if mark_as_read:
-            self.latest_read_event = None
 
-        for element in Iterate["StackEventTypeDef"](
-            client.describe_stack_events, key="StackEvents", StackName=self.stack_id
+        for index, element in enumerate(
+            Iterate["StackEventTypeDef"](
+                client.describe_stack_events, key="StackEvents", StackName=self.stack_id
+            )
         ):
             event = StackEvent.from_dict(element)
 
+            if (
+                latest_read_event is not None
+                and event.timestamp <= latest_read_event.timestamp
+            ):
+                # Check before filtering: the boundary may belong to another operation.
+                break
+
             # Update marker for last event read
-            if mark_as_read and self.latest_read_event is None:
+            if mark_as_read and index == 0:
                 self.latest_read_event = event
 
             if event.client_token != self.uuid:
                 # Event is not associated with current operations. Skip
                 continue
-            elif (
-                latest_read_event is not None
-                and latest_read_event.timestamp == event.timestamp
-            ):
-                # Event is already read so stop iterating.
-                break
             elif failed_only and event.resource_status != StackEventState.failed:
                 continue
             else:
@@ -881,6 +908,8 @@ class Stack:
         :param changeset_name: name of the changeset to apply
         :param wait: whether to wait for the completion of the command
         """
+        if wait:
+            self._reset_event_cursor(client)
         client.execute_change_set(
             ChangeSetName=changeset_name,
             StackName=self.name,
