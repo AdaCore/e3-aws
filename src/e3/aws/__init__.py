@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from types_boto3_acm_pca import ACMPCAClient
     from types_boto3_apigateway import APIGatewayClient
     from types_boto3_autoscaling import AutoScalingClient
+    from types_boto3_bedrock_agent import AgentsforBedrockClient
     from types_boto3_cloudformation import CloudFormationClient
     from types_boto3_cloudfront import CloudFrontClient
     from types_boto3_cloudwatch import CloudWatchClient
@@ -383,6 +384,11 @@ class Session:
 
     @overload
     def client(
+        self, name: Literal["bedrock-agent"], region: str | None = ...
+    ) -> AgentsforBedrockClient: ...
+
+    @overload
+    def client(
         self, name: Literal["cloudformation"], region: str | None = ...
     ) -> CloudFormationClient: ...
 
@@ -454,6 +460,7 @@ class Session:
         | SSMClient
         | STSClient
         | ACMPCAClient
+        | AgentsforBedrockClient
         | APIGatewayClient
         | AutoScalingClient
         | CloudFormationClient
